@@ -1,0 +1,223 @@
+import os
+from snakemake.io import glob_wildcards
+configfile: "configFastQToOut.yaml"
+
+
+#define wildcard
+wildcards = glob_wildcards(os.path.join(config["inputDir"], "{sampleName}_R1_001.fastq.gz"))
+allFiles = wildcards.sampleName 
+print("Matched sampleNames:", allFiles)
+
+
+rule all:
+    input:
+        expand(f"{config['outputDir']}/barcode/{{sampleName}}.txt", sampleName=allFiles),
+        #expand(f"{config['outputDir']}/qc/{{sampleName}}.checkMNase.txt", sampleName=allFiles),
+        expand(f"{config['outputDir']}/bedOut/{{sampleName}}.out", sampleName=allFiles),
+        expand(f"{config['outputDir']}/all_stats.tsv"),
+        expand(f"{config["outputDir"]}/multiqcReport.html")
+        
+        
+rule findBarcode:
+    input:
+        r1 = os.path.join(config["inputDir"], "{sampleName}_R1_001.fastq.gz")
+    output:
+        os.path.join(config["outputDir"], "barcode/{sampleName}.txt")
+    shell:
+        """
+        zgrep -m 100 --only-matching -E "[ACGTN]{{8}}\+[ACGTN]{{8}}" {input.r1} \
+        | head -100 | sort | uniq -c | sort -nr | head -1 \
+        | grep --only-matching -E "[ACGTN]{{8}}\+[ACGTN]{{8}}" \
+        > {output}
+        """
+
+       
+    
+    
+rule cutAdapt:
+    input:
+        r1 = os.path.join(config["inputDir"], "{sampleName}_R1_001.fastq.gz"),
+        r2 = os.path.join(config["inputDir"], "{sampleName}_R2_001.fastq.gz")
+    output:
+        r1 = "cutAdapt/{sampleName}_R1_001.fastq.gz",
+        r2 = "cutAdapt/{sampleName}_R2_001.fastq.gz"
+    log:
+        os.path.join(config["outputDir"], "logs/cutAdapt/{sampleName}.log")
+    params:
+        adaptFile = config["adapter"]
+    shell:
+        """
+          cutadapt \
+         -b file:{params.adaptFile} \
+         -B file:{params.adaptFile} \
+         -A \"G{{70}}X;min_overlap=25\" \
+         -a \"G{{70}}X;min_overlap=25\" \
+         -j 16 \
+         -o {output.r1} \
+         -p {output.r2} \
+         {input.r1} {input.r2} \
+         -O 10 \
+         --pair-filter=any \
+         -m 15 \
+         --action=trim \
+         > {log} 2>&1
+         """
+
+
+        
+        
+        
+rule bowtie2Align:
+    input:
+        r1 = "cutAdapt/{sampleName}_R1_001.fastq.gz",
+        r2 = "cutAdapt/{sampleName}_R2_001.fastq.gz"
+    output:
+        bam = "bowtie2/{sampleName}.bam"
+    log:
+        os.path.join(config["outputDir"], "logs/bowtie2/{sampleName}.log")
+    params:
+        args = config["bowtie2Args"],
+        index = config["genome"]
+    threads: 8
+    resources:
+        mem_mb = 16000
+    shell:
+        """
+        bowtie2 {params.args} -x {params.index} \
+        -1 {input.r1} -2 {input.r2} 2> {log} \
+        | samtools sort -@ {threads} -o {output.bam}
+        """
+        
+        
+rule picard:
+    input:
+        bam = "bowtie2/{sampleName}.bam"
+    output:
+        bam = "picard/{sampleName}_wd.bam",   
+        metrics = os.path.join(config["outputDir"], "picard/{sampleName}_dupl.tsv")
+    params:
+        picardLoc = config["picardLoc"],
+        args = config["picardArgs"]  
+    log:
+        os.path.join(config["outputDir"], "logs/picard/{sampleName}.log")
+    shell:
+        """
+        java -jar {params.picardLoc} MarkDuplicates \
+            {params.args} \
+            I={input.bam} \
+            O={output.bam} \
+            M={output.metrics} \
+        > {log} 2>&1
+        """
+
+rule insertSize:
+    input:
+        bam = "picard/{sampleName}_wd.bam"
+    output:
+        hist = os.path.join(config["outputDir"], "qc/{sampleName}_insertSize.tsv")
+    shell:
+        """
+        samtools stats -f 0x002 -F0x0400 {input.bam} \
+        | grep ^IS | cut -f2,3 > {output.hist}
+        """
+
+rule countPairs:
+    input:
+        bam = "picard/{sampleName}_wd.bam"
+    output:
+        txt = os.path.join(config["outputDir"], "qc/{sampleName}_uniPairs.txt")
+    shell:
+        r"""
+        samtools view -h {input.bam} \
+        | awk -F "\t" '{{ if (($9^2 >= 0^2) && ($9^2 <= 5000^2) || ($1 ~ "@")) print $0 }}' \
+        | samtools view -c > {output.txt}
+        """
+        
+                   
+rule genomeCoverage:
+    input:
+        bam = "picard/{sampleName}_wd.bam"
+    output:
+        cov = os.path.join(config["outputDir"], "bedOut/{sampleName}.out")
+    shell:
+        r"""
+        samtools view -h -f2 {input.bam} | awk -F "\t" '{{ if ((($9^2 >= 0^2) && ($9^2 <= 5000^2)) || ($1 ~ "@")) print $0 }}' | samtools view -b | /home/labs/barkailab/felixj/bedtools2F/bin/genomeCoverageBed -5 -fs 1 -d -ibam - | cut -f3 > {output.cov}
+        """
+        
+        
+rule checksum:
+    input:
+        bed = os.path.join(config["outputDir"], "bedOut/{sampleName}.out")
+    output:
+        txt = os.path.join(config["outputDir"], "qc/{sampleName}_checksum.txt")
+    shell:
+        """
+        sha256sum {input.bed} | cut -d' ' -f1 > {output.txt}
+        """
+
+        
+        
+        
+        
+rule writeSampleStats:
+    input:
+        uniPairs = os.path.join(config["outputDir"], "qc/{sampleName}_uniPairs.txt"),
+        insertSize = os.path.join(config["outputDir"], "qc/{sampleName}_insertSize.tsv"),
+        coverage = os.path.join(config["outputDir"], "bedOut/{sampleName}.out"),
+        checksum = os.path.join(config["outputDir"], "qc/{sampleName}_checksum.txt")
+    output:
+        stats = os.path.join(config["outputDir"], "stats/{sampleName}.stats.tsv")
+    run:
+        # Read uniPairs
+        with open(input.uniPairs) as f:
+            uniPairs = int(f.read().strip()) // 2
+
+        # Insert size mean
+        with open(input.insertSize) as f:
+            sizes, counts = [], []
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) == 2:
+                    sizes.append(int(parts[0]))
+                    counts.append(int(parts[1]))
+            mean_insert = sum(s*c for s, c in zip(sizes, counts)) / sum(counts) if counts else 0
+
+        # Coverage mean
+        with open(input.coverage) as f:
+            cov_values = [float(line.split()[1]) for line in f if len(line.split()) > 1]
+            mean_cov = sum(cov_values)/len(cov_values) if cov_values else 0
+
+        # Checksum (from bedOut)
+        with open(input.checksum) as f:
+            checksum = f.read().strip()
+
+        # Write per-sample stats
+        with open(output.stats, "w") as f:
+            f.write("sample\tuniPairs\tmean_insert\tmean_cov\tchecksum\n")
+            f.write(f"{wildcards.sampleName}\t{uniPairs}\t{mean_insert:.2f}\t{mean_cov:.2f}\t{checksum}\n")
+
+
+
+
+            
+rule mergeStats:
+    input:
+        expand(os.path.join(config["outputDir"], "stats/{sampleName}.stats.tsv"), sampleName=allFiles)
+    output:
+        os.path.join(config["outputDir"], "all_stats.tsv")
+    shell:
+        """
+        head -n1 {input[0]} > {output}
+        tail -n+2 -q {input} >> {output}
+        """
+        
+        
+rule multiQC:
+    input:
+        os.path.join(config["outputDir"], "all_stats.tsv")
+    output:
+        os.path.join(config["outputDir"], "multiqcReport.html")
+    params:
+        outdir = config["outputDir"]
+    shell:
+        "multiqc -n {output} {params.outdir}"
