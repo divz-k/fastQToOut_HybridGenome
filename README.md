@@ -2,7 +2,7 @@
 
 dryRun: snakemake -n -s Snakefile.fastqToOut --cores 1 
 
-real run: snakemake -s Snakefile.fastqToOut --cores 8 (needs 48GB)
+real run: snakemake -s Snakefile.fastqToOut --cores 8 
 
 ### Find Barcodes
 find the barcodes in this sample, 1st 8 are i7, next 8 are i5 (enrichment). first line looks like this, it has the details about the read; which instrument, position on lane, read1, not filtered and the barcodes it was demuliplexed with. read 2 looks the same (just with 2 instead of 1), same position of barcodes. we just look at 100 lines ~25 reads, if demultiplexing didnt perfectly split the reads, to make sure that a wrong accidnetal barcode isnt read? in my test case 6533004 were corrct barcode and 152470 were wrong (2%)
